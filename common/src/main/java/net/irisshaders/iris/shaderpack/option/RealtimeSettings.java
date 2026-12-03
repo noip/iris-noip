@@ -47,6 +47,7 @@ public class RealtimeSettings {
 	private final Object2DoubleMap<String> values = new Object2DoubleOpenHashMap<>();
 	private final MutableOptionValues optionValues;
 	private final Map<String, Compared> compared = new HashMap<>();
+	private @Nullable Map<String, Double> previewOverride = null;
 
 	private RealtimeSettings(Map<String, Type> types, Map<String, String> macros, MutableOptionValues optionValues) {
 		this.types = types;
@@ -220,15 +221,62 @@ public class RealtimeSettings {
 			use -> types.get(use.group(1)) == Type.BOOL ? "(" + use.group() + " != 0)" : use.group());
 	}
 
+	public boolean hasRealtimeOptions() {
+		return !types.isEmpty();
+	}
+
+	public Map<String, Double> snapshotValues() {
+		if (values.isEmpty()) {
+			return Map.of();
+		}
+
+		Map<String, Double> copy = new HashMap<>(values.size());
+		values.object2DoubleEntrySet().forEach(entry -> copy.put(entry.getKey(), entry.getDoubleValue()));
+		return copy;
+	}
+
+	public boolean differsFrom(@Nullable Map<String, Double> baseline) {
+		if (baseline == null || baseline.isEmpty()) {
+			return false;
+		}
+
+		for (Map.Entry<String, Double> entry : baseline.entrySet()) {
+			if (!values.containsKey(entry.getKey())) {
+				continue;
+			}
+			if (Double.compare(values.getDouble(entry.getKey()), entry.getValue()) != 0) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	public void setPreviewOverride(@Nullable Map<String, Double> overrideValues) {
+		this.previewOverride = overrideValues;
+	}
+
+	private double getEffectiveDouble(String name) {
+		Map<String, Double> override = this.previewOverride;
+		if (override != null) {
+			Double overridden = override.get(name);
+			if (overridden != null) {
+				return overridden;
+			}
+		}
+
+		return values.getDouble(name);
+	}
+
 	public void registerUniforms(UniformHolder holder) {
 		types.forEach((name, type) -> {
 			String uniform = uniformName(name);
 			int offset = compared.containsKey(name) ? (int) compared.get(name).loaded : 0;
 
 			switch (type) {
-				case FLOAT -> holder.uniform1f(UniformUpdateFrequency.CUSTOM, uniform, () -> values.getDouble(name));
-				case INT -> holder.uniform1i(UniformUpdateFrequency.CUSTOM, uniform, () -> (int) values.getDouble(name) - offset);
-				case BOOL -> holder.uniform1b(UniformUpdateFrequency.CUSTOM, uniform, () -> values.getDouble(name) != 0);
+				case FLOAT -> holder.uniform1f(UniformUpdateFrequency.CUSTOM, uniform, () -> getEffectiveDouble(name));
+				case INT -> holder.uniform1i(UniformUpdateFrequency.CUSTOM, uniform, () -> (int) getEffectiveDouble(name) - offset);
+				case BOOL -> holder.uniform1b(UniformUpdateFrequency.CUSTOM, uniform, () -> getEffectiveDouble(name) != 0);
 			}
 		});
 	}

@@ -4,6 +4,7 @@ import com.mojang.blaze3d.Blaze3D;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.irisshaders.iris.Iris;
 import net.irisshaders.iris.api.v0.IrisApi;
+import net.irisshaders.iris.gl.uniform.FloatSupplier;
 import net.irisshaders.iris.gui.GuiUtil;
 import net.irisshaders.iris.gui.NavigationController;
 import net.irisshaders.iris.gui.OldImageButton;
@@ -14,6 +15,7 @@ import net.irisshaders.iris.gui.element.widget.AbstractElementWidget;
 import net.irisshaders.iris.gui.element.widget.CommentedElementWidget;
 import net.irisshaders.iris.platform.IrisPlatformHelpers;
 import net.irisshaders.iris.shaderpack.ShaderPack;
+import net.irisshaders.iris.shaderpack.option.RealtimeSettings;
 import net.irisshaders.iris.uniforms.FrameUpdateNotifier;
 import net.irisshaders.iris.uniforms.transforms.SmoothedFloat;
 import net.minecraft.ChatFormatting;
@@ -43,6 +45,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -68,7 +71,7 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 
 	private final FrameUpdateNotifier notifier = new FrameUpdateNotifier();
 	public final SmoothedFloat blurTransition = new SmoothedFloat(2, 2, () -> {
-		if (guiHidden) {
+		if (guiHidden || isComparing() || this.draggedButton != null) {
 			return 0.0f;
 		} else if (this.optionMenuOpen) {
 			return 0.1f;
@@ -109,6 +112,16 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 	private float guiButtonHoverTimer = 0.0f;
 	private Button openFolderButton;
 	private OldImageButton showHideButton;
+	private @Nullable IrisButton pinBeforeButton;
+	private @Nullable HoldCompareButton compareButton;
+	private boolean baselineInitialized = false;
+	private boolean userPinnedBaseline = false;
+	private boolean reloadedSinceBaseline = false;
+	private boolean comparingByButton = false;
+	private boolean comparingByKey = false;
+	private boolean pendingApplyAfterCapture = false;
+	private boolean pendingApplyReady = false;
+	private @Nullable Map<String, Double> baselineRealtimeValues = null;
 
 	public ShaderPackScreen(Screen parent) {
 		super(Component.translatable("options.iris.shaderPackSelection.title"));
@@ -166,7 +179,36 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 				Component.literal("Enable"), Component.literal("Disable")));
 		}
 
-		if (this.draggedButton != null) {
+		this.comparingByKey = this.minecraft.level != null && !Minecraft.getInstance().hasControlDown()
+			&& InputConstants.isKeyDown(InputConstants.KEY_C);
+
+		boolean comparing = isComparing();
+		RealtimeSettings realtime = getRealtimeSettings();
+		boolean useLiveRealtimeCompare = comparing && !this.reloadedSinceBaseline && realtime.differsFrom(this.baselineRealtimeValues);
+		boolean useSnapshotCompare = comparing && !useLiveRealtimeCompare && ShaderComparisonSnapshot.INSTANCE.hasSnapshot();
+
+		if (useLiveRealtimeCompare) {
+			realtime.setPreviewOverride(this.baselineRealtimeValues);
+		} else {
+			realtime.setPreviewOverride(null);
+		}
+
+		if (comparing) {
+			if (useSnapshotCompare) {
+				ShaderComparisonSnapshot.INSTANCE.blitFullscreen(guiGraphics, this.width, this.height);
+			}
+			if (this.draggedButton != null) {
+				this.draggedButton.render(guiGraphics, mouseX, mouseY, delta, false);
+			}
+			Component badge = useLiveRealtimeCompare
+				? Component.literal("BEFORE (Live)").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
+				: useSnapshotCompare
+					? Component.literal(this.userPinnedBaseline ? "BEFORE (Pinned)" : "BEFORE (Snapshot)")
+						.withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD)
+					: Component.literal("BEFORE").withStyle(ChatFormatting.GRAY);
+			int badgeWidth = this.font.width(badge) + 8;
+			GuiUtil.drawTextPanel(this.font, guiGraphics, badge, (this.width - badgeWidth) / 2, 8);
+		} else if (this.draggedButton != null) {
 			// only render dragged button from realtime settings, everything else is hidden
 			this.draggedButton.render(guiGraphics, mouseX, mouseY, delta, false);
 		} else if (!this.guiHidden) {
@@ -180,7 +222,7 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 			this.guiButtonHoverTimer = 0.0f;
 		}
 
-		if (!this.guiHidden && this.draggedButton == null) {
+		if (!this.guiHidden && this.draggedButton == null && !comparing) {
 			guiGraphics.centeredText(this.font, this.title, (int) (this.width * 0.5), 8, 0xFFFFFFFF);
 
 			if (notificationDialog != null && notificationDialogTimer > 0) {
@@ -215,21 +257,27 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 		}
 		TOP_LAYER_RENDER_QUEUE.clear();
 
-		if (this.developmentComponent != null) {
-			guiGraphics.text(font, developmentComponent, 2, this.height - 10, 0xFFFFFFFF);
-			guiGraphics.text(font, irisTextComponent, 2, this.height - 20, 0xFFFFFFFF);
-		} else if (this.updateComponent != null) {
-			guiGraphics.text(font, updateComponent, 2, this.height - 10, 0xFFFFFFFF);
-			guiGraphics.text(font, irisTextComponent, 2, this.height - 20, 0xFFFFFFFF);
-		} else {
-			guiGraphics.text(font, irisTextComponent, 2, this.height - 10, 0xFFFFFFFF);
+		if (!comparing) {
+			if (this.developmentComponent != null) {
+				guiGraphics.text(font, developmentComponent, 2, this.height - 10, 0xFFFFFFFF);
+				guiGraphics.text(font, irisTextComponent, 2, this.height - 20, 0xFFFFFFFF);
+			} else if (this.updateComponent != null) {
+				guiGraphics.text(font, updateComponent, 2, this.height - 10, 0xFFFFFFFF);
+				guiGraphics.text(font, irisTextComponent, 2, this.height - 20, 0xFFFFFFFF);
+			} else {
+				guiGraphics.text(font, irisTextComponent, 2, this.height - 10, 0xFFFFFFFF);
+			}
 		}
 	}
 
 
 	@Override // remove the darkening background
 	public void extractBackground(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, float delta) {
-		if (this.draggedButton == null) {
+		if (this.minecraft.level == null) {
+			super.extractBackground(guiGraphics, mouseX, mouseY, delta);
+			return;
+		}
+		if (this.draggedButton == null && !this.guiHidden && !this.optionMenuOpen && !isComparing()) {
 			super.extractBackground(guiGraphics, mouseX, mouseY, delta);
 		}
 	}
@@ -312,7 +360,7 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 				.bounds(bottomCenter + 104, this.height - 27, 100, 20).build());
 
 			this.addRenderableWidget(
-				IrisButton.iris$builder(Component.translatable("options.iris.apply"), button -> this.applyChanges(), buttonTransition)
+				IrisButton.iris$builder(Component.translatable("options.iris.apply"), button -> this.applyChangesWithSnapshot(), buttonTransition)
 					.bounds(bottomCenter, this.height - 27, 100, 20).build());
 
 			this.addRenderableWidget(
@@ -341,21 +389,34 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 		}
 
 		if (inWorld) {
+			if (!this.baselineInitialized) {
+				this.baselineInitialized = true;
+				captureBaseline(false);
+			}
+
 			Component showOrHide = this.guiHidden ? Component.translatable("options.iris.gui.show") : Component.translatable(
 				"options.iris.gui.hide");
 
-			float endOfLastButton = this.width / 2.0f + 154.0f;
-			float freeSpace = this.width - endOfLastButton;
-			int x;
-			if (freeSpace > 100.0f) {
-				x = this.width - 50;
-			} else if (freeSpace < 20.0f) {
-				x = this.width - 20;
+			boolean roomOnRight = (this.width - 108) >= (this.width / 2 + 158);
+			int hideX;
+			int hideY;
+			if (roomOnRight) {
+				hideX = this.width - 28;
+				hideY = this.height - 27;
 			} else {
-				x = (int) (endOfLastButton + (freeSpace / 2.0f)) - 10;
+				float endOfLastButton = this.width / 2.0f + 154.0f;
+				float freeSpace = this.width - endOfLastButton;
+				if (freeSpace > 100.0f) {
+					hideX = this.width - 50;
+				} else if (freeSpace < 20.0f) {
+					hideX = this.width - 20;
+				} else {
+					hideX = (int) (endOfLastButton + (freeSpace / 2.0f)) - 10;
+				}
+				hideY = this.height - 39;
 			}
 
-			this.showHideButton = new OldImageButton(x, this.height - 39, 20, 20, this.guiHidden ? 20 : 0, 146, 20,
+			this.showHideButton = new OldImageButton(hideX, hideY, 20, 20, this.guiHidden ? 20 : 0, 146, 20,
 				GuiUtil.IRIS_WIDGETS_TEX, 256, 256, (button) -> {
 				this.guiHidden = !this.guiHidden;
 				this.init();
@@ -365,6 +426,30 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 			showHideButton.setTooltipDelay(Duration.ofSeconds(10));
 
 			this.addRenderableWidget(showHideButton);
+
+			if (!this.guiHidden) {
+				int compareX = roomOnRight ? this.width - 108 : this.width - 82;
+				int compareY = roomOnRight ? this.height - 27 : 6;
+				int pinX = roomOnRight ? this.width - 108 : this.width - 186;
+				int pinY = roomOnRight ? this.height - 51 : 6;
+
+				this.compareButton = new HoldCompareButton(compareX, compareY, 76, 20,
+					Component.literal("Compare (C)"), buttonTransition, this,
+					() -> this.comparingByButton = true,
+					() -> this.comparingByButton = false);
+				this.compareButton.setTooltip(Tooltip.create(
+					Component.literal("Hold (or hold C) to preview Before vs live After")));
+				this.addRenderableWidget(this.compareButton);
+
+				this.pinBeforeButton = IrisButton.iris$builder(Component.literal("Pin Before"), button -> {
+					this.userPinnedBaseline = true;
+					this.reloadedSinceBaseline = false;
+					captureBaseline(true);
+				}, buttonTransition).bounds(pinX, pinY, 100, 20).build();
+				this.pinBeforeButton.setTooltip(Tooltip.create(
+					Component.literal("Pin current view as Before baseline for Compare")));
+				this.addRenderableWidget(this.pinBeforeButton);
+			}
 		}
 
 		// NB: Don't let comment remain when exiting options screen
@@ -405,6 +490,12 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 	@Override
 	public void tick() {
 		super.tick();
+
+		if (this.pendingApplyReady) {
+			this.pendingApplyReady = false;
+			this.pendingApplyAfterCapture = false;
+			this.applyChanges();
+		}
 
 		if (this.notificationDialogTimer > 0) {
 			this.notificationDialogTimer--;
@@ -584,7 +675,22 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 	}
 
 	@Override
+	public void removed() {
+		super.removed();
+		this.comparingByButton = false;
+		this.comparingByKey = false;
+		getRealtimeSettings().setPreviewOverride(null);
+	}
+
+	@Override
 	public void onClose() {
+		this.comparingByButton = false;
+		this.comparingByKey = false;
+		this.pendingApplyAfterCapture = false;
+		this.pendingApplyReady = false;
+		getRealtimeSettings().setPreviewOverride(null);
+		ShaderComparisonSnapshot.INSTANCE.clear();
+
 		if (!dropChanges) {
 			applyChanges();
 		} else {
@@ -600,17 +706,65 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 		this.minecraft.gui.setScreen(parent);
 	}
 
+	private RealtimeSettings getRealtimeSettings() {
+		return Iris.getCurrentPack().map(pack -> pack.getShaderPackOptions().getRealtimeSettings()).orElse(RealtimeSettings.NONE);
+	}
+
+	private boolean isComparing() {
+		return this.minecraft != null && this.minecraft.level != null && (this.comparingByButton || this.comparingByKey);
+	}
+
+	private void captureBaseline(boolean notify) {
+		this.baselineRealtimeValues = getRealtimeSettings().snapshotValues();
+		ShaderComparisonSnapshot.INSTANCE.requestCapture(notify ? () -> displayNotification(
+			Component.literal("Pinned current view as Before").withStyle(ChatFormatting.YELLOW, ChatFormatting.ITALIC)) : null);
+	}
+
+	private boolean willReloadOnApply() {
+		boolean enabled = this.shaderPackList.getTopButtonRow().shadersEnabled;
+		boolean previousShadersEnabled = Iris.getIrisConfig().areShadersEnabled();
+		if (enabled != previousShadersEnabled) {
+			return true;
+		}
+
+		ShaderPackSelectionList.BaseEntry base = this.shaderPackList.getSelected();
+		if (!(base instanceof ShaderPackSelectionList.ShaderPackEntry entry)) {
+			return false;
+		}
+
+		String name = entry.getPackName();
+		String previousPackName = Iris.getIrisConfig().getShaderPackName().orElse(null);
+		return !name.equals(previousPackName) || !Iris.getShaderPackOptionQueue().isEmpty()
+			|| Iris.shouldResetShaderPackOptionsOnNextReload();
+	}
+
+	private void applyChangesWithSnapshot() {
+		if (this.minecraft.level != null && !this.userPinnedBaseline && willReloadOnApply()) {
+			if (!this.pendingApplyAfterCapture) {
+				this.pendingApplyAfterCapture = true;
+				this.pendingApplyReady = false;
+				getRealtimeSettings().setPreviewOverride(null);
+				ShaderComparisonSnapshot.INSTANCE.requestCapture(() -> this.pendingApplyReady = true);
+			}
+			return;
+		}
+
+		this.applyChanges();
+	}
+
 	private void dropChangesAndClose() {
 		dropChanges = true;
 		onClose();
 	}
 
 	public void applyChanges() {
+		getRealtimeSettings().setPreviewOverride(null);
 		ShaderPackSelectionList.BaseEntry base = this.shaderPackList.getSelected();
 		boolean enabled = this.shaderPackList.getTopButtonRow().shadersEnabled;
 		boolean previousShadersEnabled = Iris.getIrisConfig().areShadersEnabled();
 
 		if (enabled != previousShadersEnabled) {
+			this.reloadedSinceBaseline = true;
 			IrisApi.getInstance().getConfig().setShadersEnabledAndApply(enabled);
 		}
 
@@ -634,6 +788,7 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 		// Only reload if the pack would be different from before, or shaders were toggled, or options were changed, or if we're about to reset options.
 		if (!name.equals(previousPackName) || !Iris.getShaderPackOptionQueue()
 			.isEmpty() || Iris.shouldResetShaderPackOptionsOnNextReload()) {
+			this.reloadedSinceBaseline = true;
 			Iris.getIrisConfig().setShaderPackName(name);
 			IrisApi.getInstance().getConfig().setShadersEnabledAndApply(enabled);
 		}
@@ -696,5 +851,25 @@ public class ShaderPackScreen extends Screen implements HudHideable {
 
 	public Button getBottomRowOption() {
 		return openFolderButton;
+	}
+
+	private static final class HoldCompareButton extends IrisButton {
+		private final ShaderPackScreen screen;
+		private final Runnable onHoldStart;
+		private final Runnable onHoldEnd;
+
+		private HoldCompareButton(int x, int y, int width, int height, Component message, FloatSupplier alpha,
+			ShaderPackScreen screen, Runnable onHoldStart, Runnable onHoldEnd) {
+			super(x, y, width, height, message, button -> {}, DEFAULT_NARRATION, alpha);
+			this.screen = screen;
+			this.onHoldStart = onHoldStart;
+			this.onHoldEnd = onHoldEnd;
+		}
+
+		@Override
+		public void onClick(MouseButtonEvent event, boolean doubleClick) {
+			this.onHoldStart.run();
+			this.screen.runOnNextMouseRelease(this.onHoldEnd);
+		}
 	}
 }
